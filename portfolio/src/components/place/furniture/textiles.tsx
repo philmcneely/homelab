@@ -3,6 +3,7 @@
 import { RoundedBox } from "@/components/scene/RoundedBox";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { cloth, clothNormal } from "@/components/materials/cloth";
 import { useEase } from "../openable";
 import { Interactive } from "../interaction";
 import type { Dict } from "@/lib/i18n";
@@ -138,7 +139,7 @@ export function JuteRug({
       </mesh>
       <mesh position={[0, 0.0082, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[width - BORDER * 2, depth - BORDER * 2]} />
-        <meshStandardMaterial map={field} roughness={0.97} metalness={0} />
+        <meshStandardMaterial map={field} normalMap={clothNormal("jute", [width, depth])} roughness={0.97} metalness={0} />
       </mesh>
       {/* the binding, four strips standing proud of the field the way a
           whipped edge does */}
@@ -234,7 +235,7 @@ export function HallRunner({
       </mesh>
       <mesh position={[0, 0.0052, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
         <planeGeometry args={[width, length]} />
-        <meshStandardMaterial map={map} roughness={0.96} metalness={0} />
+        <meshStandardMaterial map={map} normalMap={cloth("linen", [width, length]).normalMap} roughness={0.96} metalness={0} />
       </mesh>
       {/* the fringes: a tassel every few centimetres across each end */}
       {[-1, 1].flatMap((end) =>
@@ -252,6 +253,71 @@ export function HallRunner({
           );
         }),
       )}
+    </group>
+  );
+}
+
+/** The mat's face: woven rows in two sage greens, a cream line round the
+ *  edge and a row of stepped diamonds. */
+function matTexture() {
+  const W = 448;
+  const H = 256;
+  const c = document.createElement("canvas");
+  c.width = W;
+  c.height = H;
+  const x = c.getContext("2d")!;
+  const CREAM = "#a39c7e";
+  x.fillStyle = "#4f5a40";
+  x.fillRect(0, 0, W, H);
+  x.strokeStyle = CREAM;
+  x.lineWidth = 3;
+  x.strokeRect(17, 17, W - 34, H - 34);
+  x.fillStyle = "#5d694b";
+  x.fillRect(26, 26, W - 52, H - 52);
+  // Stepped, because a weave draws a diagonal in blocks.
+  const diamond = (cx: number, r: number, colour: string) => {
+    x.fillStyle = colour;
+    for (let k = -r; k <= r; k += 6) {
+      const w = r - Math.abs(k) + 6;
+      x.fillRect(cx - w, H / 2 + k - 3, w * 2, 6);
+    }
+  };
+  for (let k = 0; k < 4; k++) {
+    const cx = 74 + k * 100;
+    diamond(cx, 60, CREAM);
+    diamond(cx, 48, "#434d37");
+    diamond(cx, 24, CREAM);
+    diamond(cx, 12, "#5d694b");
+  }
+  // the threads, each a little lighter or darker than its neighbour
+  for (let y = 0; y < H; y += 2) {
+    for (let xx = (y % 4) * 2; xx < W; xx += 8) {
+      const v = Math.abs(Math.sin(xx * 12.9 + y * 78.2) * 43758.5) % 1;
+      x.fillStyle = v > 0.5 ? `rgba(255,248,220,${(v - 0.5) * 0.22})` : `rgba(0,0,0,${(0.5 - v) * 0.4})`;
+      x.fillRect(xx, y, 7, 2);
+    }
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
+
+/** The small green mat inside the front door, flat-woven like the runner.
+ *  Origin at the centre, on the floor. */
+export function DoorMat({ position, width, depth }: { position: [number, number, number]; width: number; depth: number }) {
+  const map = useMemo(() => matTexture(), []);
+  useEffect(() => () => map.dispose(), [map]);
+  return (
+    <group position={position}>
+      <mesh position={[0, 0.002, 0]} receiveShadow>
+        <boxGeometry args={[width, 0.004, depth]} />
+        <meshStandardMaterial color="#454f38" roughness={0.97} metalness={0} />
+      </mesh>
+      <mesh position={[0, 0.0042, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+        <planeGeometry args={[width, depth]} />
+        <meshStandardMaterial map={map} normalMap={clothNormal("jute", [width, depth])} roughness={0.98} metalness={0} />
+      </mesh>
     </group>
   );
 }
@@ -284,7 +350,7 @@ function pleatTexture() {
  *  — by far the largest single colour in the flat — so at the value real
  *  unbleached cotton has it becomes a lightbox on the one wall that is supposed
  *  to be reading as night. Same reasoning as LINEN in bedroom.tsx. */
-const CURTAIN = "#8a7f6d";
+const CURTAIN = "#9a8f7b";
 
 /**
  * One panel of gathered fabric, hanging from local y 0 up to `height` and
@@ -338,12 +404,15 @@ export function Curtains({
   height,
   /** How much of its drawn width a panel keeps once gathered. */
   gather = 0.3,
+  track = { length: width + 0.1, x: 0 },
 }: {
   position: [number, number, number];
   rotation?: [number, number, number];
   width: number;
   height: number;
   gather?: number;
+  /** The rail, when it runs on past the cloth: its length and centre. */
+  track?: { length: number; x: number };
 }) {
   const txt = text[useRoomLang()];
   const half = width / 2;
@@ -373,12 +442,12 @@ export function Curtains({
       {/* The track, and a bracket at each end. It is screwed to the ceiling
           rather than over the window, which is what makes the drop read as
           full height instead of as a blind that grew. */}
-      <mesh position={[0, height + 0.03, 0]} rotation={[0, 0, Math.PI / 2]} castShadow>
-        <cylinderGeometry args={[0.011, 0.011, width + 0.1, 10]} />
+      <mesh position={[track.x, height + 0.03, 0]} rotation={[0, 0, Math.PI / 2]} castShadow>
+        <cylinderGeometry args={[0.011, 0.011, track.length, 10]} />
         <meshStandardMaterial color="#8d9298" roughness={0.34} metalness={0.85} />
       </mesh>
       {[-1, 1].map((s) => (
-        <mesh key={s} position={[s * (half + 0.05), height + 0.055, 0]}>
+        <mesh key={s} position={[track.x + s * (track.length / 2 - 0.01), height + 0.055, 0]}>
           <boxGeometry args={[0.02, 0.05, 0.02]} />
           <meshStandardMaterial color="#8d9298" roughness={0.4} metalness={0.8} />
         </mesh>
@@ -394,6 +463,7 @@ export function Curtains({
             <group key={i} ref={ref} position={[x, 0, 0]}>
               <mesh geometry={geo} castShadow receiveShadow>
                 <meshStandardMaterial
+                  {...cloth("linen", [half, height])}
                   color={CURTAIN}
                   roughness={0.94}
                   metalness={0}

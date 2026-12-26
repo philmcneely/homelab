@@ -11,13 +11,13 @@ export function RoomBackdrop() {
   return (
     <>
       <Image
-        src="/images/room-poster.webp"
+        src="/images/room-flat.webp"
         alt=""
         aria-hidden
         fill
         priority
         sizes="100vw"
-        className="room-enter__poster object-cover brightness-[0.42] saturate-[0.85]"
+        className="room-enter__poster object-cover brightness-[0.6]"
         style={{ objectPosition: "50% 58%" }}
       />
       <span
@@ -140,12 +140,12 @@ export type LoadStage = "code" | "assets" | "building";
 
 const STAGES: LoadStage[] = ["code", "assets", "building"];
 
-/** Pixel positions in room-poster.webp. The phone crop shows the stove whole
+/** Positions in room-flat.webp, counted as if it were 640x450. The phone crop shows the stove whole
  *  and catches the lantern and desk lamp spilling in from the edges. */
 const LIGHTS: { stage: LoadStage; x: number; y: number; r: number; fire?: boolean }[] = [
-  { stage: "code", x: 446, y: 272, r: 82 },
-  { stage: "assets", x: 217, y: 279, r: 56 },
-  { stage: "building", x: 390, y: 313, r: 60, fire: true },
+  { stage: "code", x: 450, y: 234, r: 74 },
+  { stage: "assets", x: 217, y: 280, r: 56 },
+  { stage: "building", x: 385, y: 302, r: 60, fire: true },
 ];
 
 function RoomLights({ stage }: { stage: LoadStage }) {

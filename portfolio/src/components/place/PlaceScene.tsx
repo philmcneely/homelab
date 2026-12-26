@@ -15,17 +15,21 @@ import {
   N8AO,
   ToneMapping,
   Vignette,
+  EffectGroup,
+  SMAA,
 } from "@react-three/postprocessing";
 import {
   BlendFunction,
   Pass,
   ToneMappingMode,
   type EffectComposer as EffectComposerImpl,
+  CopyPass,
 } from "postprocessing";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RoomLoading, type LoadStage } from "@/components/place/RoomLoading";
+import { WallCull } from "./Mirror";
 import { RoomIntro } from "./RoomIntro";
 import * as THREE from "three";
 import type { PointerLockControls as PointerLockControlsImpl } from "three-stdlib";
@@ -35,13 +39,10 @@ import { ACCENT, PANELS, panelsFor, type PanelProps } from "./Panels";
 import {
   DESK_SCREEN,
   DESK_TERMINAL,
-  ROOM,
   Room,
   SEATS,
   SEAT_LABELS,
   TV_SCREEN,
-  type LightKey,
-  type Lights,
   type Seat,
   type SeatId,
 } from "./Room";
@@ -60,8 +61,9 @@ import type { CareerData, ShelfBook, ShelfCert, ShelfData } from "./shelf";
 import type { SourceExcerpt } from "@/lib/source-excerpt";
 import { TerminalScreen } from "./Terminal";
 import { Interactive, InteractionProvider, SayProvider, type Prompt } from "./interaction";
-import { Body } from "./Body";
+import { Body, preloadBody } from "./Body";
 import { Painting } from "./Paintings";
+import { LAMP_SHELF_BULB } from "./furniture/LampShelf";
 import { HeldRemote, ThrownRemote, type RemotePlace } from "./HeldRemote";
 import { Kbd } from "@/components/primitives/Kbd";
 import { EXTRA_CHANNELS, extraTitle } from "./TvChannels";
@@ -71,8 +73,14 @@ import { SleepOverlay, useSleep } from "./Sleep";
 import { Visitor } from "./Visitor";
 import { useInfraFeed } from "./feed";
 import { DESK_X, DESK_Z, LANTERN, STOVE, at, px } from "./flat";
-import { preloadProps } from "./props";
 import { preloadSurfaces, type SurfaceSlug } from "@/components/materials/surface";
+import { RoomReflection } from "./light/RoomReflection";
+import { SHARPNESS, Sharpness } from "./Sharpness";
+import "./light/skipUnlit";
+import { BakedLight, preloadLight } from "./light/BakedLight";
+import { FillLight, Lamp, LightRig } from "./light/Rig";
+import { EVENING, type LightKey, type Lights } from "./light/scenes";
+import { LightPanel, LightsButton } from "./LightPanel";
 import { StudyEnvironment } from "@/components/materials/StudyEnvironment";
 
 // Kick both caches at module scope: the route is dynamic-imported behind a
@@ -110,15 +118,22 @@ function hasWebGL(): boolean {
  *  in one wall at a time. */
 const ROOM_SURFACES: SurfaceSlug[] = [
   "black_oak_veneer",
-  "wooden_panels",
   "plastered_wall_04",
 ];
+
+/** The bedroom face of the wall at the foot of the bed, in plan metres. */
+const BED_FOOT_WALL = 4.005;
+
+function preloadRoom() {
+  preloadSurfaces(ROOM_SURFACES);
+  preloadLight();
+  preloadBody();
+}
 
 const WEBGL_OK = hasWebGL();
 
 if (WEBGL_OK && !window.matchMedia("(pointer: coarse)").matches) {
-  preloadSurfaces(ROOM_SURFACES);
-  preloadProps();
+  preloadRoom();
 }
 
 // Screen placement. Each screen is a live DOM layer composited whether or not
@@ -171,7 +186,6 @@ const text: Dict<{
   touchTitle: string;
   touchBody: string;
   enter: string;
-  credits: string;
   exit: string;
   tvBench: string;
   holdingRemote: string;
@@ -219,7 +233,6 @@ const text: Dict<{
     touchBody:
       "Drag to look around, use the stick to walk, tap an object to open it. It downloads about 2MB, served straight from the cluster in Oslo, so it is worth being on wifi.",
     enter: "come in",
-    credits: "surfaces & models: Poly Haven (CC0) · Maxwell the cat: Zhuier (CC BY 4.0)",
     exit: "exit",
     tvBench: "TV bench",
     holdingRemote: "holding the remote",
@@ -267,7 +280,6 @@ const text: Dict<{
     touchBody:
       "Dra for å se deg rundt, bruk spaken for å gå og trykk på en ting for å åpne den. Siden laster ned rundt 2 MB rett fra clusteret i Oslo, så det lønner seg å være på wifi.",
     enter: "kom inn",
-    credits: "overflater og modeller fra Poly Haven (CC0) · katten Maxwell av Zhuier (CC BY 4.0)",
     exit: "gå ut",
     tvBench: "TV-benken",
     holdingRemote: "du holder fjernkontrollen",
@@ -469,13 +481,12 @@ function compilePost(gl: THREE.WebGLRenderer, composer: EffectComposerImpl): Pro
   const tri = new THREE.BufferGeometry();
   tri.setAttribute("position", new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
   tri.setAttribute("uv", new THREE.Float32BufferAttribute([0, 0, 2, 0, 0, 2], 2));
-  const last = composer.passes.slice(-1);
   const target = new THREE.WebGLRenderTarget(1, 1);
   const prev = gl.getRenderTarget();
   gl.setRenderTarget(target);
-  const buffered = compileQuads(gl, postMaterials(composer.passes.slice(0, -1)), tri);
+  const buffered = compileQuads(gl, postMaterials(composer.passes), tri);
   gl.setRenderTarget(null);
-  const screen = compileQuads(gl, postMaterials(last), tri);
+  const screen = compileQuads(gl, [(composer.passes.at(-1) as Pass).fullscreenMaterial], tri);
   gl.setRenderTarget(prev);
   return Promise.all([buffered, screen]).finally(() => {
     target.dispose();
@@ -507,6 +518,9 @@ function SceneReady({
         const c = composer.current;
         if (c && c.passes.length > 1) {
           post = c;
+          // The wrapper ends with a copy to the screen. Without it the last effect draws there itself.
+          const last = c.passes.at(-1);
+          if (last instanceof CopyPass) c.removePass(last);
           return compilePost(gl, c);
         }
         await new Promise((r) => setTimeout(r, 0));
@@ -519,9 +533,9 @@ function SceneReady({
     gl.setRenderTarget(sceneTarget);
     const sceneCompiled = gl.compileAsync(scene, camera).finally(() => sceneTarget.dispose());
     gl.setRenderTarget(prev);
-    Promise.all([sceneCompiled, postReady().catch(() => undefined)]).then(async () => {
-      /* Upload every texture here, one per task, or the first frame uploads
-         them all in one blocking call. */
+    /* Upload every texture here, a few milliseconds per task, or the first
+       frame uploads them all in one blocking call. */
+    const uploadTextures = async () => {
       const textures = new Set<THREE.Texture>();
       scene.traverse((o) => {
         const m = (o as THREE.Mesh).material;
@@ -531,11 +545,16 @@ function SceneReady({
           }
         }
       });
+      let since = performance.now();
       for (const t of textures) {
         if (!live) return;
         gl.initTexture(t);
+        if (performance.now() - since < 8) continue;
         await new Promise((r) => setTimeout(r, 0));
+        since = performance.now();
       }
+    };
+    Promise.all([sceneCompiled, postReady().catch(() => undefined), uploadTextures()]).then(async () => {
       /* One frame through the composer while the loading screen still covers
          it, so the shadow-map programs and the composer's buffers are made here
          rather than on the first frame the visitor sees. World matrices first:
@@ -792,17 +811,19 @@ function SeatedFocus({
  * `Lighting`) and a caster that changed every frame would redraw all six faces
  * of it every frame with it.
  */
+const FIRE_BAKE = { bakeLayer: "stove", bake: { intensity: 2.6, color: "#ff8b3a" } };
+
 function FireLight({ on }: { on: boolean }) {
   const ref = useRef<THREE.PointLight>(null);
   const [reduced] = useState(
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
-  useFrame(({ clock }) => {
+  useFrame(({ clock, scene }) => {
     const l = ref.current;
-    if (!l) return;
+    if (!l || scene.userData.baking) return;
     const t = reduced ? 0 : clock.elapsedTime;
     l.intensity = on
-      ? 7.2 + Math.sin(t * 7.1) * 0.8 + Math.sin(t * 2.7 + 1.7) * 1.2
+      ? 2.6 + Math.sin(t * 7.1) * 0.3 + Math.sin(t * 2.7 + 1.7) * 0.45
       : 0;
   });
   return (
@@ -812,8 +833,23 @@ function FireLight({ on }: { on: boolean }) {
       distance={5.4}
       decay={1.8}
       color="#ff8b3a"
+      userData={FIRE_BAKE}
     />
   );
+}
+
+/** Development only: `scripts/bake-room-light.js` calls this to write light.bin. */
+function BakeHook() {
+  const get = useThree((s) => s.get);
+  useEffect(() => {
+    const w = window as unknown as { __bakeRoomLight?: () => Promise<string> };
+    w.__bakeRoomLight = async () => {
+      const { bakeAll } = await import("./light/bake");
+      const { gl, scene } = get();
+      return bakeAll(gl, scene);
+    };
+  }, [get]);
+  return null;
 }
 
 function Lighting({
@@ -844,133 +880,45 @@ function Lighting({
     // eslint-disable-next-line react-hooks/immutability -- renderer state is mutable by design; on-demand shadows are driven this way
     gl.shadowMap.autoUpdate = false;
     gl.shadowMap.needsUpdate = true;
-  }, [gl, lights, poweredCount]);
+  }, [gl, lights.lantern, poweredCount]);
 
-  const lit = poweredCount / POWER_STEPS;
-  /* Each fitting reads its own switch. The two sources that are not
-     fittings follow something else: the ceiling bounce belongs to the lantern
-     that throws it, and the door-end fill is spill, so it tracks whether the
-     room is lit at all rather than glowing with no source behind it. */
-  const anyOn = lights.lantern || lights.desk || lights.stove;
   return (
     <>
-      {/* A room lit the way a study is at nine in the evening: nothing
-          overhead, warm lamps at lamp height, and the ceiling lit only by what
-          bounces off them. Colours are brand.ts `light` — key, bounce, rake.
-
-          Ambient and hemisphere stay low. Light from everywhere at once
-          flattens the gradient that tells you what shape a thing is, so
-          brightness belongs in fittings that have a direction and fall off.
-
-          The fill is the cool one, which looks backwards for a warm room and
-          is what makes it work: warmth is a relationship, not a value, and
-          with an amber fill every surface lands on the same sepia. This is the
-          bounce — the forest through the window — against which the lamps read
-          as warm. */}
-      {/* With the lamps off these come up rather than staying put, or a visitor
-          who switched the light off across the room cannot see the lamp well
-          enough to switch it back on. */}
-      <ambientLight intensity={anyOn ? 0.16 : 0.34} color="#31251a" />
-      <hemisphereLight args={["#6f9c72", "#241a12", anyOn ? 0.38 : 0.62]} />
-
+      <FillLight />
       {/* The lantern. Main light and the only shadow caster, sitting inside
           the shade at the height the shade actually is. A point light this low
           throws long shadows across the floor rather than short ones straight
           down, which is most of what separates lamplight from daylight. */}
-      <pointLight
-        position={[LANTERN.x, 0.96, LANTERN.z]}
-        intensity={lights.lantern ? 26 : 0}
+      <Lamp
+        channel="lantern"
+        position={[LANTERN.x, LAMP_SHELF_BULB, LANTERN.z]}
+        intensity={6.5}
         distance={8.5}
         decay={1.5}
-        color="#ffd49a"
+        color="#ffe3c2"
         castShadow
-        shadow-mapSize={[1024, 1024]}
+        /* Coarse and blurred on purpose: the shade is a wide source, and its
+           shadows have soft edges. Finer maps bring the hard line back. */
+        shadow-mapSize={[256, 256]}
+        shadow-radius={8}
         shadow-bias={-0.0015}
-        shadow-normalBias={0.03}
-      />
-      {/* The bounce the lantern throws up the wall and across the ceiling.
-          This is the single detail that makes a warm lamp look like it is in
-          the room rather than pasted over it: without a lit patch above it the
-          ceiling stays flat grey and quietly contradicts the fitting. */}
-      <pointLight
-        position={[LANTERN.x - 0.5, ROOM.h - 0.5, LANTERN.z]}
-        intensity={lights.lantern ? 5 : 0}
-        distance={4.4}
-        decay={1.9}
-        color="#ffd49a"
+        shadow-normalBias={0.06}
       />
       <FireLight on={lights.stove} />
       {/* the mushroom lamp on the desk, the second pool of warm */}
-      <pointLight
-        position={[DESK_X + 0.66, 1.0, DESK_Z - 0.12]}
-        intensity={lights.desk ? 8.5 : 0}
+      <Lamp
+        channel="desk"
+        position={[DESK_X - 0.66, 1.0, DESK_Z + 0.12]}
+        intensity={2.2}
         distance={3.6}
         decay={1.9}
-        color="#ffca8a"
+        color="#ffdfb8"
       />
-      {/* Low warm fills for the three rooms no fitting stands in: the entré,
-          the bedroom and the bathroom. Weak enough to read as spill from a
-          ceiling fitting rather than as lamps the visitor can never find, and
-          without them those rooms are caves the moment you walk into them. */}
-      <pointLight
-        position={at(5.2, 1.95, 5.4)}
-        intensity={anyOn ? 5.4 : 0}
-        distance={5.6}
-        decay={1.8}
-        color="#ffca8a"
-      />
-      <pointLight
-        position={at(5.15, 2.05, 1.15)}
-        intensity={anyOn ? 3.2 : 0}
-        distance={4.6}
-        decay={1.9}
-        color="#ffca8a"
-      />
-      <pointLight
-        position={at(5.15, 2.05, 3.7)}
-        intensity={anyOn ? 3.8 : 0}
-        distance={3.8}
-        decay={1.9}
-        color="#ffd49a"
-      />
-      {/* The strip under the wall units, which is the fitting the worktop is
-          actually lit by and the one part of the living room the lantern at the
-          north end and the desk lamp at the south both fail to reach. */}
-      <pointLight
-        position={at(3.62, 1.4, 4.03)}
-        intensity={anyOn ? 7.2 : 0}
-        distance={2.7}
-        decay={1.6}
-        color="#ffca8a"
-      />
-      {/* The three north windows, as light rather than as scenery. Dusk over
-          the treeline is a real source and the only one in the flat that is
-          not a lamp, so it is cool, weak, and sits just inside the glass where
-          a window's light actually falls off from. It stays on with the lamps
-          off: the room should never go darker than the sky outside it. */}
-      {([
-        [1.075, 5.6],
-        [2.45, 5.8],
-        [5.1, 7.0],
-      ] as const).map(([x, intensity]) => (
-        <pointLight
-          key={x}
-          position={at(x, 1.68, 0.78)}
-          intensity={intensity}
-          distance={4.8}
-          decay={1.6}
-          color="#8fb4c9"
-        />
-      ))}
-
-      {/* monitor spill */}
-      <pointLight
-        position={[DESK_X, 1.25, DESK_Z - 0.35]}
-        intensity={1.6 * lit}
-        distance={2.8}
-        decay={2}
-        color="#bcd8ef"
-      />
+      {/* Everything without a lamp of its own to stand in, and every bounce:
+          the windows, the monitor, the three rooms with a ceiling fitting. A
+          light added to `SOURCES` costs nothing per frame, one added here is
+          paid for by every pixel. */}
+      <BakedLight />
     </>
   );
 }
@@ -985,36 +933,46 @@ function Lighting({
    and the eye reads the whole room as decals on a backdrop. AO is what makes
    objects look like they are resting on things. It costs no download, which
    is why it belongs ahead of any asset work. */
-function Post({ composer }: { composer: React.RefObject<EffectComposerImpl | null> }) {
+/** Off while the security camera is on, which draws over the whole picture. */
+function Post({ composer, enabled }: { composer: React.RefObject<EffectComposerImpl | null>; enabled: boolean }) {
   return (
-    /* multisampling 2, down from 4. Measured at 1.8ms a frame for the step
-       from 4 to 0 at 8 Mpx, and half of that comes back for free at 2 — which
-       still resolves the room's many straight edges (door stiles, shelf
-       boards, bezels) without the shimmer that 0 would bring. */
-    <EffectComposer ref={composer} multisampling={2} enableNormalPass={false}>
+    /* No multisampling: at full sharpness it cost 3ms a frame, and SMAA on the
+       finished picture gives the same clean edges for a tenth of that. */
+    <EffectComposer ref={composer} enabled={enabled} multisampling={0} enableNormalPass={false}>
       <N8AO
         aoRadius={0.55}
         intensity={2.6}
         distanceFalloff={0.9}
         color="#2b2a26"
         halfRes
+        aoSamples={10}
       />
       {/* Threshold lowered so the lamp shades bloom, not just the screens.
           The glow around a warm shade is doing real work here — it is what
           makes the lantern look like it is emitting rather than painted. */}
       <Bloom
         intensity={0.42}
-        luminanceThreshold={0.58}
+        luminanceThreshold={0.92}
         luminanceSmoothing={0.26}
         mipmapBlur
       />
       <ToneMapping mode={ToneMappingMode.ACES_FILMIC} />
-      <Vignette offset={0.34} darkness={0.42} blendFunction={BlendFunction.NORMAL} />
+      <Vignette offset={0.34} darkness={0.28} blendFunction={BlendFunction.NORMAL} />
+      {/* Its own pass: merged with the others it would read the picture from
+          before the tone mapping. */}
+      <EffectGroup>
+        <SMAA />
+      </EffectGroup>
     </EffectComposer>
   );
 }
 
-function Scene({
+/** One element for good: it draws its light again whenever it renders. */
+const STUDY = <StudyEnvironment scale={12} />;
+
+/** Memoised, as the HUD beside it renders again with every look and caption. A
+ *  prop made afresh in the parent undoes that without a sign. */
+const Scene = memo(function Scene({
   data,
   source,
   phase,
@@ -1138,6 +1096,10 @@ function Scene({
 
   const lang = useRoomLang();
   const upNext = (tvChannel + 1) % TV_CHANNELS;
+  const held = holdingRemote || thrown !== null;
+  const remote = useMemo(() => ({ held, place: remotePlace, onPickUp: pickUpRemote }), [held, remotePlace, pickUpRemote]);
+  const { lantern, desk, stove } = lights;
+  const fittings = useMemo(() => ({ lantern, desk, stove }), [lantern, desk, stove]);
   const remoteDetail = text[lang].toChannel(upNext + 1, channelName(upNext, lang));
   const stopSnake = useCallback(() => setPlayingSnake(false), [setPlayingSnake]);
   /* P starts Snake while its channel is up and the remote is in hand. */
@@ -1183,7 +1145,6 @@ function Scene({
     <>
       <color attach="background" args={["#241a12"]} />
       <fog attach="fog" args={["#241a13", 16, 42]} />
-      <Lighting poweredCount={poweredCount} lights={lights} />
       <SayProvider value={onCaption}>
       <InteractionProvider
         enabled={interacting && !paused}
@@ -1194,7 +1155,10 @@ function Scene({
         {/* Image-based lighting, the same one the shelf and the bench use.
             Without it metal and plastic have nothing to reflect and every
             surface reads as flat paint. */}
-        <StudyEnvironment scale={12} />
+        {STUDY}
+        <LightRig lights={lights} screens={poweredCount / POWER_STEPS}>
+        <RoomReflection lamps={JSON.stringify(lights)} />
+        <Lighting poweredCount={poweredCount} lights={lights} />
         <Room
           onCaption={onCaption}
           shelf={shelf}
@@ -1208,13 +1172,13 @@ function Scene({
           onOpenPrinter={onOpenPrinter}
           printerOpen={printerOpen}
           onClosePrinter={onClosePrinter}
-          lights={lights}
+          lights={fittings}
           onToggleLight={onToggleLight}
           seated={seated}
           onSit={onSit}
-          remote={{ held: holdingRemote || thrown !== null, place: remotePlace, onPickUp: pickUpRemote }}
+          remote={remote}
         />
-        <Post composer={composer} />
+        <Post composer={composer} enabled={!watching} />
         <CctvView active={watching} />
         {/* Fires only once everything above has resolved, which is the honest
             "the room is ready" signal. Progress percentage alone is not: it
@@ -1222,29 +1186,40 @@ function Scene({
             scene has yet to mount, so a bar driven purely by it finishes to a
             blank canvas. */}
         <Body
-          // Zoomed onto a screen the eye sits low and close: the body drops into
-          // its sitting pose right under the camera and its arm fills the view.
-          hidden={seated === "bed" || visitor || dragging || desktopActive || printerOpen}
-          sitting={seated !== null}
+          // Zoomed onto a screen from a stand, the eye has left the body behind.
+          hidden={visitor || dragging || (seated === null && (desktopActive || printerOpen))}
+          seat={seated}
           holding={holdingRemote}
           whole={watching}
         />
         {holdingRemote && <HeldRemote onPutDown={putDownRemote} onThrow={throwRemote} />}
         {thrown && <ThrownRemote from={thrown.from} velocity={thrown.velocity} onLand={landRemote} />}
         <SceneReady onReady={onSceneReady} onCompiled={onSceneCompiled} composer={composer} />
+        </LightRig>
       </Suspense>
-      {/* Over the television, centred on its screen. Here rather than in Room
-          because the fjord reads the live feed's uptime history. */}
+      {/* Over the television, as in the real flat. */}
+      <Painting
+        art={{ kind: "riverbank" }}
+        position={[px(0.005), 1.517, TV_SCREEN.position[2] + 0.4]}
+        rotation={[0, Math.PI / 2, 0]}
+        width={0.5}
+        height={0.7}
+      />
+      <Painting
+        art={{ kind: "tern" }}
+        position={[px(0.005), 1.42, TV_SCREEN.position[2] - 0.17]}
+        rotation={[0, Math.PI / 2, 0]}
+        width={0.28}
+        height={0.41}
+      />
+      {/* At the foot of the bed. Here and not in Room, because the fjord reads
+          the live feed's uptime history. */}
       <Painting
         art={{ kind: "fjord", history: data.status?.history }}
-        position={[px(0.01), 1.85, TV_SCREEN.position[2] - 0.27]}
+        position={at(BED_FOOT_WALL, 1.55, 2.2)}
         rotation={[0, Math.PI / 2, 0]}
       />
-      <Painting
-        art={{ kind: "aurora" }}
-        position={[px(0.01), 1.85, TV_SCREEN.position[2] + 0.27]}
-        rotation={[0, Math.PI / 2, 0]}
-      />
+      <Painting art={{ kind: "aurora" }} position={at(BED_FOOT_WALL, 1.55, 1.66)} rotation={[0, Math.PI / 2, 0]} />
       {connected && (
         <>
           <DesktopScreen
@@ -1335,7 +1310,7 @@ function Scene({
       )}
     </>
   );
-}
+});
 
 type Phase = "loading" | "exploring";
 
@@ -1429,6 +1404,12 @@ export default function PlaceScene({
     setThrown(null);
   }, []);
 
+  const remoteHand = useMemo(
+    () => ({ holdingRemote, remotePlace, pickUpRemote, putDownRemote, thrown, throwRemote, landRemote }),
+    [holdingRemote, remotePlace, pickUpRemote, putDownRemote, thrown, throwRemote, landRemote],
+  );
+  const tv = useMemo(() => ({ channel: tvChannel, next: nextChannel, playingSnake, setPlayingSnake }), [tvChannel, nextChannel, playingSnake]);
+
   const [showBinds, setShowBinds] = useState(true);
   /* Read during the first render rather than in an effect. It gates whether
      the Canvas mounts at all, and a Canvas that mounts for one frame before the
@@ -1442,7 +1423,17 @@ export default function PlaceScene({
   const [entered, setEntered] = useState(false);
   /** Desktop reads the intro while the room loads behind it. Touch skips it:
    *  its opt-in screen already explains the room. */
+  // Phones start a step down: they have the pixels but not the speed.
+  const [sharpness, setSharpness] = useState(coarse ? 2 : 0);
   const [introOpen, setIntroOpen] = useState(!coarse);
+  /** The intro covers the whole room, so the room rests behind it once it has
+   *  drawn the frames that warm it up. */
+  const [warm, setWarm] = useState(false);
+  useEffect(() => {
+    if (!compiled) return;
+    const t = setTimeout(() => setWarm(true), 1500);
+    return () => clearTimeout(t);
+  }, [compiled]);
   const touchMove = useRef<MoveInput>({ x: 0, y: 0 });
   const [contextLost, setContextLost] = useState(false);
   const onContextLost = useCallback(() => setContextLost(true), []);
@@ -1456,11 +1447,9 @@ export default function PlaceScene({
      what it should be the first time you see it — the switches are something to
      find, not a state to arrive in. Not persisted for the same reason: a return
      visit opening into a dark room would read as broken, not as remembered. */
-  const [lights, setLights] = useState<Lights>({
-    lantern: true,
-    desk: true,
-    stove: true,
-  });
+  const [lights, setLights] = useState<Lights>(EVENING);
+  const [lightsOpen, setLightsOpen] = useState(false);
+  const [lightsFound, setLightsFound] = useState(false);
   const toggleLight = useCallback(
     (k: LightKey) => setLights((l) => ({ ...l, [k]: !l[k] })),
     [],
@@ -1471,7 +1460,7 @@ export default function PlaceScene({
      Without this, WASD still walks you across the room while a card is open
      or you are typing at the terminal — the pointer is released but the key
      handlers are on window and do not know that. */
-  const paused = card !== null || terminalActive || introOpen || playingSnake || watching || printerOpen || desktopActive;
+  const paused = card !== null || terminalActive || introOpen || playingSnake || watching || printerOpen || desktopActive || lightsOpen;
 
   /* Opening a card releases the pointer, because the card is a DOM panel and
      the visitor needs a cursor to click its link. Closing it hands the pointer
@@ -1481,6 +1470,9 @@ export default function PlaceScene({
     setTerminalActive(false);
     controlsRef.current?.unlock();
   }, []);
+  const openHardware = useCallback((hw: Parameters<typeof hardwareCard>[0]) => openCard(hardwareCard(hw, lang)), [openCard, lang]);
+  const openBook = useCallback((b: Parameters<typeof bookCard>[0]) => openCard(bookCard(b, lang)), [openCard, lang]);
+  const openCert = useCallback((c: Parameters<typeof certCard>[0]) => openCard(certCard(c, lang)), [openCard, lang]);
 
   /* The terminal needs the cursor released to take keystrokes, same as a card,
      but it stays in the room rather than opening an overlay. */
@@ -1518,6 +1510,16 @@ export default function PlaceScene({
   }, []);
   const closePrinter = useCallback(() => {
     setPrinterOpen(false);
+    relock();
+  }, [relock]);
+
+  const openLights = useCallback(() => {
+    setLightsOpen(true);
+    setLightsFound(true);
+    controlsRef.current?.unlock();
+  }, []);
+  const closeLights = useCallback(() => {
+    setLightsOpen(false);
     relock();
   }, [relock]);
 
@@ -1632,6 +1634,23 @@ export default function PlaceScene({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [paused]);
+
+  // L opens the lights from anywhere in the room, and closes them.
+  useEffect(() => {
+    if (phase !== "exploring" || (paused && !lightsOpen)) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (isTyping(e.target) || e.repeat || e.metaKey || e.ctrlKey) return;
+      if (e.code === "KeyL") {
+        if (lightsOpen) closeLights();
+        else openLights();
+      } else if (lightsOpen && e.code === "Escape") {
+        if (!coarse) setFreeLook(true);
+        setLightsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [phase, paused, lightsOpen, openLights, closeLights, coarse]);
 
   /* Konami code: the room goes disco for a while. Reduced motion gets the
      caption only; a flashing overlay is exactly what that setting refuses. */
@@ -1762,8 +1781,7 @@ export default function PlaceScene({
             // The module-scope preload skipped touch, so kick it here. Both
             // are cache-backed, so this stays the overlap it is on desktop
             // rather than a second round of fetches.
-            preloadSurfaces(ROOM_SURFACES);
-            preloadProps();
+            preloadRoom();
             setEntered(true);
           }}
           className={NOTICE_BUTTON}
@@ -1791,14 +1809,10 @@ export default function PlaceScene({
           /* PCF, set explicitly: "soft" asks for PCFSoftShadowMap, which three.js
              r185 no longer has and replaces with PCF plus a warning. */
           shadows="percentage"
-          /* Capped at 1.5, down from 1.8. The room is fill-rate bound and this
-             is the cheapest frame time in the build: on a Retina display at a
-             2056x1202 window, 1.8 renders 8.0 Mpx against 5.6 at 1.5, for a
-             sharpness difference that is very hard to see and 1.9ms a frame
-             that is not. Measured 74 -> 91fps together with the multisampling
-             change below. */
-          dpr={[1, 1.5]}
-          frameloop={compiled ? "always" : "never"}
+          /* The largest cost in the scene is pixels, so this is what gives way
+             on a slow machine. See Sharpness. */
+          dpr={[1, SHARPNESS[sharpness]]}
+          frameloop={compiled && !(introOpen && warm) ? "always" : "never"}
           gl={{
             antialias: false, // the composer multisamples instead
             powerPreference: "high-performance",
@@ -1826,9 +1840,9 @@ export default function PlaceScene({
             onCaption={setCaption}
             shelf={shelf}
             career={career}
-            onInspect={(hw) => openCard(hardwareCard(hw, lang))}
-            onOpenBook={(b) => openCard(bookCard(b, lang))}
-            onOpenCert={(c) => openCard(certCard(c, lang))}
+            onInspect={openHardware}
+            onOpenBook={openBook}
+            onOpenCert={openCert}
             onOpenCard={openCard}
             onExitRoom={exitRoom}
             watching={watching}
@@ -1844,8 +1858,8 @@ export default function PlaceScene({
             onTerminalEnter={enterTerminal}
             onTerminalExit={exitTerminal}
             onCrash={crash}
-            remoteHand={{ holdingRemote, remotePlace, pickUpRemote, putDownRemote, thrown, throwRemote, landRemote }}
-            tv={{ channel: tvChannel, next: nextChannel, playingSnake, setPlayingSnake }}
+            remoteHand={remoteHand}
+            tv={tv}
             paused={paused}
             lights={lights}
             onToggleLight={toggleLight}
@@ -1858,6 +1872,9 @@ export default function PlaceScene({
             dragging={sleep.dragging}
           />
           <WorldMatrices />
+          {sharpness < SHARPNESS.length - 1 && <Sharpness onSlow={() => setSharpness((s) => s + 1)} />}
+          {process.env.NODE_ENV !== "production" && <BakeHook />}
+          <WallCull />
           <ContextGuard onLost={onContextLost} />
           </RoomLangContext>
         </Canvas>
@@ -1889,23 +1906,19 @@ export default function PlaceScene({
         </div>
       </div>
 
-      {/* CC0 asset attribution. Poly Haven does not require it, but shipping
-          other people's work with no credit is not something to be casual
-          about. */}
-      {/* Narrow and wrapped, so it never runs into the centred hint on a laptop screen. */}
-      <div className="pointer-events-none absolute bottom-6 right-6 z-20 flex max-w-[14rem] flex-col gap-3 text-right font-mono text-[10px] max-sm:max-w-[46vw]">
-        {/* The touch controls in words. In one column with the credits, so the two never overlap. */}
-        {coarse && phase === "exploring" && !paused && !seated && (
-          <p className="leading-relaxed text-fg-3" style={{ textShadow: "0 0 8px rgba(0,0,0,0.95)" }}>
-            {t.touchDrag}
-            <br />
-            {t.touchMarkers}
-            <br />
-            {t.touchTap}
-          </p>
-        )}
-        <p className="text-snow/25">{t.credits}</p>
-      </div>
+      {/* The touch controls in words. Narrow and wrapped, so they never run into the centred hint. */}
+      {coarse && phase === "exploring" && !paused && !seated && (
+        <p
+          className="pointer-events-none absolute bottom-6 right-6 z-20 max-w-[14rem] text-right font-mono text-[10px] leading-relaxed text-fg-3 max-sm:max-w-[46vw]"
+          style={{ textShadow: "0 0 8px rgba(0,0,0,0.95)" }}
+        >
+          {t.touchDrag}
+          <br />
+          {t.touchMarkers}
+          <br />
+          {t.touchTap}
+        </p>
+      )}
 
       {/* exit */}
       <Link
@@ -1915,6 +1928,11 @@ export default function PlaceScene({
       >
         {t.exit}
       </Link>
+
+      {phase === "exploring" && !introOpen && !watching && (
+        <LightsButton open={lightsOpen} fresh={!lightsFound} touch={coarse} onClick={lightsOpen ? closeLights : openLights} />
+      )}
+      {lightsOpen && <LightPanel lights={lights} onChange={setLights} onClose={closeLights} touch={coarse} />}
 
       {watching && (
         <CctvOverlay model={HOUSE.camera.model} where={t.tvBench} touch={coarse} onExit={stopWatching} />

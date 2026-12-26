@@ -203,20 +203,25 @@ export function doorOpenings(): { id: string; box: Box; horizontal: boolean }[] 
 }
 
 /**
- * Where the three pieces the floor plan was marked up with go.
+ * Where the pieces the floor plan was marked up with go.
  * Red: the TV bench on the west wall. Green: the sofa facing it.
+ * Between them, the coffee table, clear of the chaise and
+ * leaving the bench side wide enough to walk.
  * Blue: the desk against the south wall in the south-west corner.
  */
 export const MARKS = {
   tvBench: { x0: 0.05, z0: 0.55, x1: 0.5, z1: 2.55 },
   sofa: { x0: 1.65, z0: 0.3, x1: 2.55, z1: 2.4 },
+  coffeeTable: { x0: 1.13, z0: 1.1, x1: 1.53, z1: 2.1 },
   desk: { x0: 0.15, z0: 5.35, x1: 1.55, z1: 6.05 },
 } as const satisfies Record<string, Rect>;
 
-/** Where the lantern stands, in plan metres: on the west wall just south of
- *  the cabinet. The rig hangs its sources off this so the fitting and the
+/** Where the lantern stands, in plan metres: on the west wall, against the
+ *  south end of the cabinet. The rig hangs its sources off this so the fitting and the
  *  light it casts cannot drift apart. */
-export const LANTERN = { x: px(0.5), z: pz(2.9) };
+export const LANTERN = { x: px(0.3), z: pz(2.71) };
+/** The blanket basket, between the lantern and the chimney breast. */
+export const BASKET = at(0.34, 0, 3.07);
 
 /**
  * The wood stove, mid-way along the west wall between the cabinet and the
@@ -247,7 +252,7 @@ export const TABLE = { x: px(0.51), z: pz(4.495) };
  * frame and mapped out through `deskWorld` in Room.tsx. Writing them as world coordinates
  * instead means remembering to flip two signs at every call site.
  */
-export const DESK = { x: 0.95, z: 5.7, w: 1.6, d: 0.72 };
+export const DESK = { x: 0.95, z: 5.69, w: 1.6, d: 0.8, top: 0.755 };
 export const DESK_X = px(DESK.x);
 export const DESK_Z = pz(DESK.z);
 export const DESK_D = DESK.d;
@@ -255,4 +260,13 @@ export const DESK_D = DESK.d;
 /** Where the chair is tucked in. Exported because FirstPerson has to put a
  *  collision box in the same place, and a chair you can walk through is worse
  *  than no chair. */
-export const CHAIR_Z = pz(DESK.z - 0.62);
+export const CHAIR_Z = pz(DESK.z - 0.66);
+
+/** The ceiling spots, in world space: eight in the living room, two in the
+ *  bedroom, four in the bathroom, two in the hall. */
+const LIVING_SPOTS = [0.75, 2.25, 3.75, 5.25].flatMap((z) => [at(1.15, 0, z), at(2.75, 0, z)]);
+const BEDROOM_SPOTS = [at(5.0, 0, 0.8), at(5.0, 0, 1.9)];
+const BATH_SPOTS = [at(4.65, 0, 3.25), at(5.65, 0, 3.25), at(4.65, 0, 4.15), at(5.65, 0, 4.15)];
+const HALL_SPOTS = [at(4.6, 0, 5.4), at(5.75, 0, 5.4)];
+export const SPOTS = { living: LIVING_SPOTS, bedroom: BEDROOM_SPOTS, bath: BATH_SPOTS, hall: HALL_SPOTS };
+export const DOWNLIGHTS = Object.values(SPOTS).flat();
